@@ -62,15 +62,25 @@ service cloud.firestore {
         && d.numEmpleado is string && normEmp(d.numEmpleado) == id;
     }
 
+    // fechas: { Lunes: 'AAAA-MM-DD' } fecha real de cada dia de detalle.
+    // anteriores: dias de semanas anteriores apartados hasta que el admin los archiva (28 dic 2026).
     function validOrder() {
       let d = request.resource.data;
-      return d.keys().hasOnly(['nombre', 'numEmpleado', 'fecha', 'total', 'detalle', 'opciones'])
+      return d.keys().hasOnly(['nombre', 'numEmpleado', 'fecha', 'total', 'detalle', 'opciones', 'fechas', 'anteriores'])
         && d.nombre is string && d.nombre.size() > 0 && d.nombre.size() <= 120
         && d.numEmpleado is string && d.numEmpleado.size() > 0 && d.numEmpleado.size() <= 20
         && d.fecha is string && d.fecha.size() <= 40
         && d.total is int && d.total >= 0 && d.total <= 50
         && d.detalle is map && d.detalle.size() <= 7
-        && (!('opciones' in d) || (d.opciones is map && d.opciones.size() <= 7));
+        && (!('opciones' in d) || (d.opciones is map && d.opciones.size() <= 7))
+        && (!('fechas' in d) || (d.fechas is map && d.fechas.size() <= 7))
+        && (!('anteriores' in d) || (d.anteriores is list && d.anteriores.size() <= 60));
+    }
+
+    // El colaborador no puede quitar dias de semanas anteriores: van al historial y al descuento de BUK
+    function conservaAnteriores() {
+      return resource == null
+        || request.resource.data.get('anteriores', []).hasAll(resource.data.get('anteriores', []));
     }
 
     function validComentario() {
@@ -126,8 +136,10 @@ service cloud.firestore {
     match /orders/{id} {
       allow get: if isAdmin() || (numEmp() != null && numEmp() == id);
       allow list: if isAdmin();
-      allow create, update: if isAdmin() || (validOrder() && esMiPedido(id, request.resource.data));
-      allow delete: if isAdmin() || esMiPedido(id, resource.data);
+      allow create, update: if isAdmin()
+        || (validOrder() && esMiPedido(id, request.resource.data) && conservaAnteriores());
+      allow delete: if isAdmin()
+        || (esMiPedido(id, resource.data) && resource.data.get('anteriores', []).size() == 0);
     }
 
     // --- Buzon: cualquiera crea; admin lee, marca leido y borra ---

@@ -34,6 +34,7 @@ Los PIN viven en Firestore `config/secrets` (nadie los lee desde el navegador) y
 | Término | Significado |
 |---|---|
 | Pedido | Los días de la semana que un colaborador pide comer. Un documento por colaborador (`orders/{numEmp}`) |
+| Pedido por revisar | Pedido de antes del 28 dic 2026 que mezcló días de varias semanas: el admin elige de qué semana es cada día |
 | Cortesía | Comida para alguien sin número de empleado (invitados, ingresos). La registra el admin |
 | Catálogo | Lista de números de empleado con su nombre. Sin estar en el catálogo no se puede pedir |
 | Historial / quincena | Comidas archivadas por quincena (`historial/AAAA-M-Q1` o `Q2`), base del reporte para BUK. Solo lo lee el admin |
@@ -53,6 +54,18 @@ Los PIN viven en Firestore `config/secrets` (nadie los lee desde el navegador) y
   pidió y las cortesías, con el botón "Enviar orden de hoy". La tabla de la semana sigue igual.
 - **Cada colaborador solo ve su historial** (30 oct 2026, Jorge Anaya): el historial completo solo lo
   lee el admin. Al archivar se actualiza `mis_comidas/{numEmp}` de cada colaborador archivado.
+- **Cada día pedido lleva su fecha real** (28 dic 2026, Jorge Anaya): "Pedidos de hoy" mostraba pedidos
+  de noviembre porque el pedido solo guardaba el nombre del día y, al volver a pedir, se mezclaban
+  semanas en el mismo documento. Ahora `orders/{numEmp}` guarda `fechas` (`{Lunes: 'AAAA-MM-DD'}`) y
+  los días de semanas anteriores se apartan en `anteriores` (el colaborador no los puede quitar).
+  Pedidos de hoy, la tabla, la orden a cocina y el Excel cuentan solo los días de la semana del menú
+  publicado. El mes y el año del menú son los del primer día; los días con número menor son del mes
+  siguiente (y después de diciembre, enero del año siguiente).
+- **Se archiva por día** (28 dic 2026): cada comida va a la quincena de su fecha (no a la de la última
+  vez que se guardó el pedido). Una semana que cruza de quincena o de año se reparte.
+- **Pedidos por revisar** (28 dic 2026): los documentos de antes del arreglo que se crearon en una
+  semana y se actualizaron en otra no se sabe de qué semana es cada día. No se adivina: no cuentan en
+  la orden ni en BUK hasta que el admin elige la semana de cada día en "Pedidos por revisar".
 
 ## Integraciones
 
@@ -69,7 +82,8 @@ No ofrece datos a otras apps (ver `docs/contrato.md`). Lo que **consume**:
 - Reglas de acceso a los datos: `firestore.rules`. Se publican con `firebase deploy --only firestore:rules`.
 - Entrada desde el Gestor: `functions/index.js` (Cloud Function `ssoCallback`, Node 22, 2nd gen).
 - Pruebas: `tests/rules.test.js` (reglas, emulador de Firestore), `tests/orden-cocina.test.js`,
-  `tests/pedidos-hoy.test.js` y `tests/historial.test.js`.
+  `tests/pedidos-hoy.test.js`, `tests/historial.test.js` y `tests/fechas.test.js`. `tests/cargar.js` saca
+  las funciones de `index.html` y trae el escenario del 28 dic 2026 (pedido mezclado con noviembre).
 - Scripts de una sola vez (se corren en Cloud Shell): `setup/llenar_mis_comidas.py`.
 - Publicación: GitHub Pages publica `main` solo. La Function y las reglas se despliegan a mano con
   firebase CLI (ver README).

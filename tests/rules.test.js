@@ -152,3 +152,44 @@ test('historial: el admin con PIN lee el historial y escribe los resumenes', asy
   await assertSucceeds(setDoc(doc(db, 'mis_comidas/123'), { quincenas: { '2026-10-Q2': 3 } }));
   await assertSucceeds(getDocs(collection(db, 'mis_comidas')));
 });
+
+// --- Pedido con fechas por dia y dias de semanas anteriores apartados (28 dic 2026) ---
+const mezclado = (extra = {}) => pedido('123', {
+  detalle: { Lunes: 1 }, fechas: { Lunes: '2026-12-28' },
+  anteriores: [{ dia: 'Martes', fecha: '2026-11-17', cantidad: 1, opcion: '' }], ...extra,
+});
+
+test('empleado guarda su pedido con fechas por dia y dias anteriores apartados', async () => {
+  const db = emp('123');
+  await assertSucceeds(setDoc(doc(db, 'orders/123'), mezclado()));
+  // agrega un dia de esta semana sin tocar los anteriores
+  await assertSucceeds(setDoc(doc(db, 'orders/123'), mezclado({
+    detalle: { Lunes: 1, Martes: 1 }, total: 2, fechas: { Lunes: '2026-12-28', Martes: '2026-12-29' } })));
+  // puede apartar mas dias viejos
+  await assertSucceeds(setDoc(doc(db, 'orders/123'), mezclado({ anteriores: [
+    { dia: 'Martes', fecha: '2026-11-17', cantidad: 1, opcion: '' },
+    { dia: 'Jueves', fecha: '2026-11-19', cantidad: 1, opcion: '' }] })));
+});
+
+test('empleado NO borra los dias de semanas anteriores (van a BUK)', async () => {
+  const db = emp('123');
+  await assertSucceeds(setDoc(doc(db, 'orders/123'), mezclado()));
+  await assertFails(setDoc(doc(db, 'orders/123'), pedido('123')));
+  await assertFails(setDoc(doc(db, 'orders/123'), mezclado({ anteriores: [] })));
+  await assertFails(deleteDoc(doc(db, 'orders/123')));
+  // cancelar su ultimo dia de esta semana deja el documento con los anteriores
+  await assertSucceeds(setDoc(doc(db, 'orders/123'), mezclado({ detalle: {}, fechas: {}, opciones: {}, total: 0 })));
+});
+
+test('fechas y anteriores con forma invalida se rechazan', async () => {
+  const db = emp('123');
+  await assertFails(setDoc(doc(db, 'orders/123'), pedido('123', { fechas: 'Lunes' })));
+  await assertFails(setDoc(doc(db, 'orders/123'), pedido('123', { anteriores: { a: 1 } })));
+});
+
+test('el admin archiva: quita los anteriores o borra el pedido', async () => {
+  await env.withSecurityRulesDisabled(async (ctx) => { await setDoc(doc(ctx.firestore(), 'orders/123'), mezclado()); });
+  const db = await adminDb();
+  await assertSucceeds(setDoc(doc(db, 'orders/123'), pedido('123', { fechas: { Lunes: '2026-12-28' } })));
+  await assertSucceeds(deleteDoc(doc(db, 'orders/123')));
+});
