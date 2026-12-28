@@ -520,6 +520,11 @@ body {
 .hoy-platillo { background: var(--proesa-teal-100); color: var(--proesa-teal-900); border-radius: 20px; padding: 4px 12px; font-size: 0.85rem; font-weight: 600; }
 .hoy-lista { font-size: 0.88rem; line-height: 1.7; margin: 0 0 12px; padding-left: 18px; }
 .hoy-vacio { color: var(--muted); font-size: 0.9rem; margin: 10px 0; }
+.hoy-revisar { background: #fff3cd; color: #856404; border-radius: 8px; padding: 8px 12px; font-size: 0.85rem; margin: 8px 0; }
+.revisar-card { border-left-color: #e67e22; }
+.revisar-item { border-top: 1px solid var(--border); padding: 10px 0; font-size: 0.88rem; }
+.revisar-dia { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 6px 0 0 12px; }
+.revisar-dia select { padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); font-family: inherit; }
 .admin-btn-ayuda { font-size: 0.78rem; color: var(--muted); line-height: 1.6; margin: -6px 0 14px; }
 .orders-log h3 { margin-bottom: 15px; }
 
@@ -979,6 +984,13 @@ body { padding-bottom: 80px; }
     <div id="hoyContenido"></div>
   </div>
 
+  <!-- PEDIDOS POR REVISAR (documentos que mezclaron dias de varias semanas) -->
+  <div class="hoy-card revisar-card" id="revisarCard" hidden>
+    <div class="hoy-head"><h4>Pedidos por revisar</h4></div>
+    <p class="hoy-ayuda-texto">Estos pedidos se hicieron antes del arreglo del 28 de diciembre y juntan días de varias semanas: no se sabe de qué semana es cada día. Elige la semana de cada día y dale Guardar. Los de esta semana vuelven a contar en Pedidos de hoy y en la tabla; los de semanas anteriores se archivan con "Limpiar Pedidos". Mientras no los revises no cuentan en la orden ni en BUK.</p>
+    <div id="revisarContenido"></div>
+  </div>
+
   <div class="admin-form-section">
     <h4>Datos de la Semana</h4>
     <div class="form-row">
@@ -1350,13 +1362,14 @@ function fsToJs(f) {
   return null;
 }
 
-async function fsRead(path) {
+async function fsRead(path, conCreado) {
   const r = await fsFetch(`${FS_BASE}/${path}`);
   if (!r.ok) return null;
   const doc = await r.json();
   if (!doc.fields) return null;
   const obj = {};
   for (const [k, v] of Object.entries(doc.fields)) obj[k] = fsToJs(v);
+  if (conCreado) obj._creado = doc.createTime;
   return obj;
 }
 
@@ -1438,6 +1451,7 @@ async function loadFsCollection(path) {
     const obj = {};
     for (const [k, v] of Object.entries(doc.fields || {})) obj[k] = fsToJs(v);
     obj._id = doc.name.split('/').pop();
+    obj._creado = doc.createTime;  // cuando se creo el documento (sirve para fechar pedidos viejos sin fechas)
     return obj;
   });
 }
@@ -1446,7 +1460,7 @@ async function loadFsCollection(path) {
 async function loadMisOrders() {
   if (adminAuth) return loadFsCollection('orders');
   if (!AUTH.numEmp) return [];
-  const doc = await fsRead(`orders/${AUTH.numEmp}`);
+  const doc = await fsRead(`orders/${AUTH.numEmp}`, true);
   return doc ? [Object.assign(doc, { _id: AUTH.numEmp })] : [];
 }
 
@@ -1497,7 +1511,8 @@ async function loadFromCloud() {
 }
 
 async function saveOrder(order) {
-  const { _id, ...data } = order;
+  const data = {};
+  Object.entries(order).forEach(([k, v]) => { if (!k.startsWith('_') && v !== undefined) data[k] = v; });
   return fsWrite(`orders/${orderDocId(order.numEmpleado)}`, data);
 }
 
@@ -1506,24 +1521,179 @@ async function deleteOrder(numEmp) {
   return r.ok;
 }
 
-// Lunes 00:00 (hora local) de la semana en curso
-function inicioSemanaActual() {
-  const d = new Date(); d.setHours(0, 0, 0, 0);
+// --- FECHA REAL DE CADA DIA PEDIDO (28 dic 2026) ---
+// Antes el pedido solo guardaba el nombre del dia ("Lunes") y un solo documento por colaborador
+// mezclaba dias de semanas distintas. Ahora cada dia guarda su fecha en `fechas` y los dias de
+// semanas anteriores se apartan en `anteriores` hasta que el admin los archiva.
+
+function fechaISO(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+// 'AAAA-MM-DD' -> Date local a mediodia (sin brincos de zona horaria)
+function deISO(s) {
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y, m - 1, d, 12);
+}
+
+// Lunes 00:00 (hora local) de la semana de una fecha
+function lunesDe(fecha) {
+  const d = new Date(fecha); d.setHours(0, 0, 0, 0);
   d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
   return d;
 }
 
-// Pedidos de semanas anteriores. Los hechos desde el lunes de esta semana no se archivan
-// ni se borran: son de la semana en curso (p. ej. si se publica el menu ya con pedidos).
-function pedidosAnteriores() {
-  const ini = inicioSemanaActual();
-  return ordersData.filter(o => !o.fecha || new Date(o.fecha) < ini);
+// Lunes 00:00 (hora local) de la semana en curso
+function inicioSemanaActual() {
+  return lunesDe(new Date());
 }
 
-async function deleteOrders(lista) {
-  await Promise.all(lista.map(o =>
-    fsFetch(`${FS_BASE}/orders/${o._id || orderDocId(o.numEmpleado)}`, { method: 'DELETE' })
-  ));
+// Lunes = 0 ... Domingo = 6
+function offsetDia(dia) {
+  const n = DAY_MAP[(dia || '').toLowerCase().trim()];
+  return n === undefined ? -1 : (n + 6) % 7;
+}
+
+// Fecha real de un dia del menu. El mes y el año del menu son los del primer dia: si el numero es
+// menor, ya es el mes siguiente (y despues de diciembre, enero del año siguiente).
+function fechaDiaMenu(menuDia, menu) {
+  const mesIdx = MONTH_NAMES.indexOf(menu.mes);
+  if (!menuDia || mesIdx === -1 || !menu.anio) return null;
+  const first = (menu.dias && menu.dias[0] && menu.dias[0].fecha) || menuDia.fecha;
+  let anio = parseInt(menu.anio), mes = mesIdx;
+  if (menuDia.fecha < first) { mes++; if (mes > 11) { mes = 0; anio++; } }
+  return new Date(anio, mes, menuDia.fecha);
+}
+
+// { Lunes: '2026-12-28', ..., Viernes: '2027-01-01' } del menu publicado
+function fechasMenu(menu) {
+  const f = {};
+  (menu.dias || []).forEach(d => { const x = fechaDiaMenu(d, menu); if (x) f[d.dia] = fechaISO(x); });
+  return f;
+}
+
+// Dias del menu cuya fecha no cae en ese dia de la semana (mes o año mal capturados)
+function diasMalFechados(menu) {
+  return (menu.dias || []).filter(d => {
+    const x = fechaDiaMenu(d, menu);
+    return !x || x.getDay() !== DAY_MAP[d.dia.toLowerCase().trim()];
+  }).map(d => `${d.dia} ${d.fecha}`);
+}
+
+// Pedidos de antes de este cambio no traen `fechas`. Si el documento se creo y se actualizo por
+// ultima vez en la misma semana, sus dias son de esa semana (el colaborador no puede pedir dias
+// que ya pasaron). Si no, se mezclaron semanas: no se adivina, el admin decide (null).
+function semanaLegado(o) {
+  if (!o.fecha || !o._creado) return null;
+  const upd = lunesDe(new Date(o.fecha));
+  const cre = lunesDe(new Date(o._creado));
+  return cre.getTime() === upd.getTime() ? upd : null;
+}
+
+// Todos los dias de un pedido con su fecha real ('AAAA-MM-DD' o null si no se sabe):
+// los de `detalle` (origen 'detalle') y los apartados de semanas anteriores (origen 'anteriores').
+function diasDelPedido(o) {
+  const res = [];
+  const fechas = o.fechas || {};
+  const ref = semanaLegado(o);
+  Object.entries(o.detalle || {}).forEach(([dia, cantidad]) => {
+    if (!(cantidad > 0)) return;
+    let fecha = fechas[dia] || null;
+    if (!fecha && ref && offsetDia(dia) >= 0) {
+      const d = new Date(ref); d.setDate(d.getDate() + offsetDia(dia)); fecha = fechaISO(d);
+    }
+    res.push({ dia, cantidad, opcion: (o.opciones && o.opciones[dia]) || '', fecha, origen: 'detalle' });
+  });
+  (o.anteriores || []).forEach(a => {
+    if (a && a.cantidad > 0 && a.fecha) res.push({ dia: a.dia, cantidad: a.cantidad, opcion: a.opcion || '', fecha: a.fecha, origen: 'anteriores' });
+  });
+  return res;
+}
+
+// Vista de cada pedido con SOLO los dias de la semana del menu publicado (detalle, opciones, total)
+// y en `revisar` los dias sin fecha cierta. Es lo que usan Pedidos de hoy, la tabla, la orden y el Excel.
+function pedidosDelMenu(orders, menu) {
+  const fm = fechasMenu(menu);
+  return orders.map(o => {
+    const detalle = {}, opciones = {}, revisar = [];
+    diasDelPedido(o).forEach(x => {
+      if (x.origen !== 'detalle') return;
+      if (!x.fecha) { revisar.push(x.dia); return; }
+      if (fm[x.dia] === x.fecha) { detalle[x.dia] = x.cantidad; if (x.opcion) opciones[x.dia] = x.opcion; }
+    });
+    const total = Object.values(detalle).reduce((a, b) => a + b, 0);
+    return Object.assign({}, o, { detalle, opciones, total, revisar });
+  }).filter(o => o.total > 0 || o.revisar.length > 0);
+}
+
+// Pedido listo para guardar: los dias de la semana del menu (y los que estan por revisar) se quedan
+// en `detalle` con su fecha; los de semanas anteriores pasan a `anteriores` para no mezclarlos ni
+// perderlos (van al historial y al reporte de BUK cuando el admin archiva).
+function separarAnteriores(o, menu) {
+  const fm = fechasMenu(menu);
+  const fechasMenuOrden = Object.values(fm).sort();
+  const lunesMenu = fechasMenuOrden.length ? fechaISO(lunesDe(deISO(fechasMenuOrden[0]))) : fechaISO(inicioSemanaActual());
+  const out = { nombre: o.nombre, numEmpleado: o.numEmpleado, fecha: o.fecha, total: 0, detalle: {}, opciones: {}, fechas: {}, anteriores: (o.anteriores || []).slice() };
+  if (o._id) out._id = o._id;
+  diasDelPedido(o).forEach(x => {
+    if (x.origen !== 'detalle') return;
+    if (x.fecha && x.fecha !== fm[x.dia] && x.fecha < lunesMenu) {
+      out.anteriores.push({ dia: x.dia, fecha: x.fecha, cantidad: x.cantidad, opcion: x.opcion });
+      return;
+    }
+    out.detalle[x.dia] = x.cantidad;
+    if (x.opcion) out.opciones[x.dia] = x.opcion;
+    if (x.fecha) out.fechas[x.dia] = x.fecha;
+  });
+  out.total = Object.values(out.detalle).reduce((a, b) => a + b, 0);
+  if (!out.anteriores.length) delete out.anteriores;
+  return out;
+}
+
+// Pedido sin los dias anteriores a `lunesISO` (ya archivados). null si no le queda nada.
+function quitarArchivados(o, menu, lunesISO) {
+  const base = separarAnteriores(o, menu);
+  Object.keys(base.detalle).forEach(dia => {
+    if (base.fechas[dia] && base.fechas[dia] < lunesISO) { delete base.detalle[dia]; delete base.opciones[dia]; delete base.fechas[dia]; }
+  });
+  if (base.anteriores) {
+    base.anteriores = base.anteriores.filter(a => !(a.fecha < lunesISO));
+    if (!base.anteriores.length) delete base.anteriores;
+  }
+  base.total = Object.values(base.detalle).reduce((a, b) => a + b, 0);
+  return (Object.keys(base.detalle).length || base.anteriores) ? base : null;
+}
+
+// Pedidos con dias de semanas anteriores (fecha cierta antes del lunes de esta semana).
+// Los dias de esta semana no se archivan ni se borran aunque esten en el mismo documento.
+function pedidosAnteriores() {
+  const lunes = fechaISO(inicioSemanaActual());
+  return ordersData.filter(o => diasDelPedido(o).some(x => x.fecha && x.fecha < lunes));
+}
+
+// Pedidos con dias que no se sabe de que semana son (documentos mezclados antes del 28 dic 2026)
+function pedidosPorRevisar() {
+  return ordersData.filter(o => diasDelPedido(o).some(x => !x.fecha));
+}
+
+// Comidas en orders/ que aun no estan en el historial, una por dia con su fecha (para BUK y factura)
+function comidasSinArchivar() {
+  const res = [];
+  ordersData.forEach(o => diasDelPedido(o).forEach(x => {
+    if (x.fecha) res.push(Object.assign({ numEmpleado: o.numEmpleado, nombre: o.nombre }, x));
+  }));
+  return res;
+}
+
+// Despues de archivar: reescribe cada pedido sin sus dias viejos, o lo borra si ya no le queda nada
+async function guardarSinArchivados(lista) {
+  const lunes = fechaISO(inicioSemanaActual());
+  const oks = await Promise.all(lista.map(o => {
+    const resto = quitarArchivados(o, menuData, lunes);
+    if (resto) return saveOrder(resto);
+    return fsFetch(`${FS_BASE}/orders/${o._id || orderDocId(o.numEmpleado)}`, { method: 'DELETE' }).then(r => r.ok);
+  }));
+  return oks.every(Boolean);
 }
 
 // Comidas por quincena de un colaborador, sumando su numero aunque este escrito distinto (ceros, minusculas)
@@ -1621,8 +1791,9 @@ function getDisplayMonth(fechaNum, menu) {
   if (!menu.dias || menu.dias.length < 2) return menu.mes;
   const firstDate = menu.dias[0].fecha;
   if (fechaNum < firstDate) {
+    // Cruce de mes (y de año: despues de Diciembre sigue Enero)
     const idx = MONTH_NAMES.indexOf(menu.mes);
-    return idx >= 0 && idx < 11 ? MONTH_NAMES[idx + 1] : menu.mes;
+    return idx >= 0 ? MONTH_NAMES[(idx + 1) % 12] : menu.mes;
   }
   return menu.mes;
 }
@@ -1641,16 +1812,18 @@ function renderMenu() {
   const numEmpVal = numEmpInput ? numEmpInput.value.trim() : '';
   const numEmpNorm = numEmpVal ? (numEmpVal.toUpperCase().replace(/^0+/, '') || '0') : '';
   // Dias que este numero ya tiene pedidos: se marcan "Ya pedido" y no cuentan en la barra de abajo
-  const pedidoActual = numEmpNorm ? ordersData.find(o => (o.numEmpleado || '').toUpperCase().replace(/^0+/, '') === numEmpNorm) : null;
-  const diasYaPedidos = (pedidoActual && pedidoActual.detalle) || {};
+  // Solo cuentan los dias de la semana de este menu (y los que estan por revisar con el comedor)
+  const pedidoActual = numEmpNorm ? diasPedidosDe(numEmpNorm) : null;
+  const diasYaPedidos = pedidoActual ? pedidoActual.dias : {};
 
   menuData.dias.forEach((d, i) => {
     quantities[i] = quantities[i] || 0;
     const hasAlt = d.platoAlternativo && d.platoAlternativo.trim().replace(/-/g, '').length > 0;
     const yaPedido = !!diasYaPedidos[d.dia];
+    const porRevisar = yaPedido && pedidoActual.revisar.includes(d.dia);
     if (yaPedido) {
       quantities[i] = 0;
-      const op = pedidoActual.opciones && pedidoActual.opciones[d.dia];
+      const op = pedidoActual.pedido.opciones && pedidoActual.pedido.opciones[d.dia];
       selections[i] = hasAlt && op === d.platoAlternativo ? 'alternativa' : 'principal';
     }
     if (!selections[i]) selections[i] = 'principal';
@@ -1702,7 +1875,7 @@ function renderMenu() {
       <div class="day-order">
         ${yaPedido ? `
         <button class="order-toggle ya-pedido" id="qty-${i}" onclick="avisoYaPedido()">&#10003; Ya pedido</button>
-        ${passed ? '' : '<div class="ya-pedido-nota">Para quitarlo usa Cancelar Pedido</div>'}` : `
+        ${porRevisar ? '<div class="ya-pedido-nota">Pendiente de revisar con el comedor</div>' : passed ? '' : '<div class="ya-pedido-nota">Para quitarlo usa Cancelar Pedido</div>'}` : `
         <button class="order-toggle" id="qty-${i}" onclick="pedirDia(${i})">Pedir</button>`}
       </div>
     `;
@@ -1717,12 +1890,22 @@ function preMarcarDias() {
   renderMenu();
 }
 
+// Dias que un numero ya tiene pedidos EN LA SEMANA DE ESTE MENU: { pedido, dias: {Lunes: 1}, revisar: [...] }
+function diasPedidosDe(numNorm) {
+  const p = ordersData.find(o => orderDocId(o.numEmpleado) === numNorm);
+  if (!p) return null;
+  const v = pedidosDelMenu([p], menuData)[0];
+  if (!v) return { pedido: p, dias: {}, revisar: [] };
+  const dias = Object.assign({}, v.detalle);
+  v.revisar.forEach(d => { dias[d] = 1; });
+  return { pedido: p, dias, revisar: v.revisar, opciones: v.opciones };
+}
+
 function diaYaPedido(i) {
   const v = (document.getElementById('numEmpleado').value || '').trim();
   if (!v) return false;
-  const num = v.toUpperCase().replace(/^0+/, '') || '0';
-  const p = ordersData.find(o => (o.numEmpleado || '').toUpperCase().replace(/^0+/, '') === num);
-  return !!(p && p.detalle && menuData.dias[i] && p.detalle[menuData.dias[i].dia]);
+  const r = diasPedidosDe(orderDocId(v));
+  return !!(r && menuData.dias[i] && r.dias[menuData.dias[i].dia]);
 }
 
 function avisoYaPedido() {
@@ -1777,11 +1960,14 @@ async function enviarPedido() {
   const numNormCheck = numEmp.toUpperCase().replace(/^0+/, '') || '0';
   const yaExiste = ordersData.find(o => (o.numEmpleado || '').toUpperCase().replace(/^0+/, '') === numNormCheck);
 
+  const fm = fechasMenu(menuData);
   const nuevosDias = {};
   const nuevasOpciones = {};
+  const nuevasFechas = {};
   menuData.dias.forEach((d, i) => {
-    if (quantities[i] > 0 && (adminVisible || !isDayPassed(d.dia))) {
+    if (quantities[i] > 0 && (adminVisible || !isDayPassed(d.dia)) && fm[d.dia]) {
       nuevosDias[d.dia] = quantities[i];
+      nuevasFechas[d.dia] = fm[d.dia];
       const hasAlt = d.platoAlternativo && d.platoAlternativo.trim().replace(/-/g, '').length > 0;
       if (hasAlt) {
         nuevasOpciones[d.dia] = selections[i]==='alternativa' ? d.platoAlternativo : d.platoFuerte;
@@ -1793,26 +1979,29 @@ async function enviarPedido() {
   let order;
   let esActualizacion = false;
   if (yaExiste) {
-    const diasExistentes = Object.keys(yaExiste.detalle || {});
+    // Los dias de semanas anteriores se apartan en `anteriores` (no se mezclan ni se pierden)
+    const base = separarAnteriores(yaExiste, menuData);
+    const diasExistentes = Object.keys(base.detalle);
     const diasNuevosReales = Object.keys(nuevosDias).filter(d => !diasExistentes.includes(d));
     if (diasNuevosReales.length === 0) {
       showToast('Ya tienes pedido para esos días');
       return;
     }
     ultimosDiasNuevos = diasNuevosReales;
-    Object.assign(yaExiste.detalle, nuevosDias);
-    if (!yaExiste.opciones) yaExiste.opciones = {};
-    Object.assign(yaExiste.opciones, nuevasOpciones);
-    yaExiste.total = Object.values(yaExiste.detalle).reduce((a,b) => a+b, 0);
-    yaExiste.fecha = new Date().toISOString();
-    order = yaExiste;
+    diasNuevosReales.forEach(d => {
+      base.detalle[d] = nuevosDias[d];
+      base.fechas[d] = nuevasFechas[d];
+      if (nuevasOpciones[d]) base.opciones[d] = nuevasOpciones[d];
+    });
+    base.total = Object.values(base.detalle).reduce((a,b) => a+b, 0);
+    base.fecha = new Date().toISOString();
+    order = base;
     esActualizacion = true;
   } else {
     ultimosDiasNuevos = null;
-    order = { nombre, numEmpleado: numEmp, fecha: new Date().toISOString(), total, detalle: nuevosDias, opciones: nuevasOpciones };
+    order = { nombre, numEmpleado: numEmp, fecha: new Date().toISOString(), total, detalle: nuevosDias, opciones: nuevasOpciones, fechas: nuevasFechas };
   }
 
-  if (!esActualizacion) ordersData.push(order);
   const saved = await saveOrder(order);
   if (!saved) { await loadFromCloud(); showToast('Error al guardar, intenta de nuevo'); return; }
   await loadFromCloud();
@@ -1824,7 +2013,7 @@ async function enviarPedido() {
     document.getElementById('modalDias').textContent = ultimosDiasNuevos.join(' · ');
   } else {
     document.querySelector('.modal-subtitle').textContent = 'Tu pedido quedo registrado.';
-    document.getElementById('modalDias').textContent = Object.keys(order.detalle).join(' · ');
+    document.getElementById('modalDias').textContent = Object.keys(nuevosDias).join(' · ');
   }
   document.getElementById('modalBg').classList.add('open');
   renderOrders();
@@ -1972,6 +2161,13 @@ async function guardarMenu() {
 
   if (!valid) { showToast('Llena los campos obligatorios'); return; }
 
+  // Cada pedido guarda la fecha real del dia: el mes y el año deben ser los del PRIMER dia del menu
+  const malFechados = diasMalFechados({ mes, anio, dias });
+  if (malFechados.length) {
+    showToast(`Revisa mes y año (son los del primer día): ${malFechados.join(', ')} no cae en ese día`);
+    return;
+  }
+
   menuData = { mes, semana, anio, dias };
 
   const anteriores = pedidosAnteriores();
@@ -1990,7 +2186,7 @@ async function guardarMenu() {
     const histOk = await Promise.all(Object.keys(historialData).map(k => saveHistorial(k)));
     if (histOk.some(r => !r)) { showToast('Error al guardar historial, pedidos no archivados'); renderMenu(); return; }
     await actualizarMisComidas(anteriores);
-    await deleteOrders(anteriores);
+    await guardarSinArchivados(anteriores);
     await loadFromCloud();
     cortesiasData = [];
     await saveCortesias();
@@ -2024,13 +2220,17 @@ function compartirMenuWhatsApp() {
 }
 
 function enviarOrdenCocinera() {
-  if (!ordersData.length && !cortesiasData.length) { showToast('No hay pedidos'); return; }
+  // Solo los dias de la semana del menu publicado (no los de semanas anteriores en el mismo pedido)
+  const vista = pedidosDelMenu(ordersData, menuData);
+  const pedidos = vista.filter(o => o.total > 0);
+  const porRevisar = vista.filter(o => o.revisar.length).length;
+  if (!pedidos.length && !cortesiasData.length) { showToast(porRevisar ? 'Solo hay pedidos por revisar' : 'No hay pedidos'); return; }
 
   const dayTotals = {};
   const dayOpciones = {};
   menuData.dias.forEach(d => { dayTotals[d.dia] = 0; dayOpciones[d.dia] = {}; });
 
-  ordersData.forEach(o => {
+  pedidos.forEach(o => {
     menuData.dias.forEach(d => {
       const qty = (o.detalle && o.detalle[d.dia]) || 0;
       dayTotals[d.dia] += qty;
@@ -2067,7 +2267,7 @@ function enviarOrdenCocinera() {
   });
 
   msg += `\n*Detalle por persona:*\n`;
-  ordersData.forEach(o => {
+  pedidos.forEach(o => {
     const dias = menuData.dias.filter(d => o.detalle[d.dia] > 0).map(d => {
       let txt = d.dia.substring(0,3);
       if (o.opciones && o.opciones[d.dia]) txt += `(${o.opciones[d.dia].substring(0,15)})`;
@@ -2083,6 +2283,8 @@ function enviarOrdenCocinera() {
     });
   }
 
+  if (porRevisar) msg += `\n_${porRevisar} pedido(s) por revisar no se incluyen_\n`;
+
   window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
 }
 
@@ -2090,12 +2292,16 @@ function enviarOrdenCocinera() {
 // --- PEDIDOS DE HOY ---
 // Lo que hay que preparar hoy: total, platillos, personas y cortesias del dia del menu que es hoy
 function resumenHoy(fecha) {
-  const hoy = (fecha || new Date()).getDay();
-  const dia = menuData.dias.find(d => DAY_MAP[d.dia.toLowerCase().trim()] === hoy);
+  // El dia del menu cuya fecha real es hoy (si el menu publicado es de otra semana, no hay servicio)
+  const hoy = fechaISO(fecha || new Date());
+  const fm = fechasMenu(menuData);
+  const dia = menuData.dias.find(d => fm[d.dia] === hoy);
   if (!dia) return null;
   const platillos = {};
   const personas = [];
-  ordersData.forEach(o => {
+  const revisar = [];
+  pedidosDelMenu(ordersData, menuData).forEach(o => {
+    if (o.revisar.includes(dia.dia)) revisar.push({ num: o.numEmpleado || '', nombre: o.nombre });
     const qty = (o.detalle && o.detalle[dia.dia]) || 0;
     if (qty <= 0) return;
     const platillo = (o.opciones && o.opciones[dia.dia]) || dia.platoFuerte;
@@ -2106,7 +2312,7 @@ function resumenHoy(fecha) {
   if (cortesias.length) platillos[dia.platoFuerte] = (platillos[dia.platoFuerte] || 0) + cortesias.length;
   personas.sort((a, b) => (parseInt(a.num) || 99999) - (parseInt(b.num) || 99999));
   const total = Object.values(platillos).reduce((a, b) => a + b, 0);
-  return { dia, total, platillos, personas, cortesias };
+  return { dia, total, platillos, personas, cortesias, revisar };
 }
 
 function renderHoy() {
@@ -2115,12 +2321,17 @@ function renderHoy() {
   const r = resumenHoy();
   if (!r) {
     document.getElementById('hoyTitulo').textContent = 'Pedidos de hoy';
-    cont.innerHTML = '<p class="hoy-vacio">Hoy no hay servicio en el menú publicado.</p>';
+    const mal = diasMalFechados(menuData);
+    cont.innerHTML = '<p class="hoy-vacio">Hoy no hay servicio en el menú publicado.</p>'
+      + (mal.length ? `<p class="hoy-revisar">Las fechas del menú no cuadran (${esc(mal.join(', '))}): revisa mes y año, son los del primer día.</p>` : '');
     return;
   }
   document.getElementById('hoyTitulo').textContent = `Pedidos de hoy · ${r.dia.dia} ${r.dia.fecha}`;
-  if (!r.total) { cont.innerHTML = '<p class="hoy-vacio">Todavía no hay pedidos ni cortesías para hoy.</p>'; return; }
-  let html = `<div class="hoy-total">${r.total} comida${r.total !== 1 ? 's' : ''}</div>`;
+  const avisoRev = r.revisar.length
+    ? `<p class="hoy-revisar">${r.revisar.length} pedido(s) de ${esc(r.dia.dia)} por revisar no se cuentan: ${r.revisar.map(p => (p.num ? '#' + esc(p.num) + ' ' : '') + esc(p.nombre)).join(', ')}. Elige su semana en "Pedidos por revisar".</p>`
+    : '';
+  if (!r.total) { cont.innerHTML = avisoRev + '<p class="hoy-vacio">Todavía no hay pedidos ni cortesías para hoy.</p>'; return; }
+  let html = avisoRev + `<div class="hoy-total">${r.total} comida${r.total !== 1 ? 's' : ''}</div>`;
   html += '<div class="hoy-platillos">' + Object.entries(r.platillos).map(([p, n]) => `<span class="hoy-platillo">${esc(p)}: ${n}</span>`).join('') + '</div>';
   html += '<ol class="hoy-lista">' + r.personas.map(p => `<li>${p.num ? '#' + esc(p.num) + ' ' : ''}${esc(p.nombre)} · ${esc(p.platillo)}</li>`).join('');
   html += r.cortesias.map(n => `<li>${esc(n)} · Cortesía</li>`).join('') + '</ol>';
@@ -2143,16 +2354,84 @@ function enviarOrdenHoy() {
   window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
 }
 
+// --- PEDIDOS POR REVISAR ---
+// Lunes posibles de un pedido mezclado: desde la semana en que se creo hasta la de su ultima actualizacion
+function semanasPosibles(o) {
+  const fin = lunesDe(o.fecha ? new Date(o.fecha) : new Date());
+  const ini = lunesDe(o._creado ? new Date(o._creado) : fin);
+  const out = [];
+  for (const d = new Date(ini); d <= fin; d.setDate(d.getDate() + 7)) out.push(fechaISO(d));
+  return out.slice(-30);
+}
+
+function etiquetaSemana(lunesISO) {
+  const d = deISO(lunesISO);
+  const mes = MONTH_NAMES[d.getMonth()].substring(0, 3).toLowerCase();
+  return `Semana del ${d.getDate()} ${mes} ${d.getFullYear()}` + (lunesISO === fechaISO(inicioSemanaActual()) ? ' (esta semana)' : '');
+}
+
+function renderRevisar() {
+  const card = document.getElementById('revisarCard');
+  if (!card) return;
+  const lista = pedidosPorRevisar();
+  card.hidden = !lista.length;
+  if (!lista.length) return;
+  let html = '';
+  lista.forEach(o => {
+    const id = o._id || orderDocId(o.numEmpleado);
+    const semanas = semanasPosibles(o);
+    html += `<div class="revisar-item"><strong>${o.numEmpleado ? '#' + esc(o.numEmpleado) + ' ' : ''}${esc(o.nombre)}</strong>`;
+    html += ` <small style="color:var(--muted)">creado ${o._creado ? esc(new Date(o._creado).toLocaleDateString('es-MX')) : '?'} · última vez ${o.fecha ? esc(new Date(o.fecha).toLocaleDateString('es-MX')) : '?'}</small>`;
+    diasDelPedido(o).filter(x => !x.fecha).forEach(x => {
+      html += `<div class="revisar-dia">${esc(x.dia)}${x.opcion ? ' · ' + esc(x.opcion) : ''}
+        <select data-rev="${esc(id)}" data-dia="${esc(x.dia)}"><option value="">— ¿de qué semana es? —</option>
+        ${semanas.map(l => `<option value="${l}">${etiquetaSemana(l)}</option>`).join('')}</select></div>`;
+    });
+    html += `<button class="btn-export" style="margin-top:8px" onclick="resolverRevisar('${esc(id)}')">Guardar</button></div>`;
+  });
+  document.getElementById('revisarContenido').innerHTML = html;
+}
+
+// Pone a cada dia la fecha de la semana que eligio el admin y separa los de semanas anteriores
+function fecharDias(o, eleccion) {
+  const fechas = Object.assign({}, o.fechas || {});
+  Object.entries(eleccion).forEach(([dia, lunesISO]) => {
+    const d = deISO(lunesISO); d.setDate(d.getDate() + offsetDia(dia));
+    fechas[dia] = fechaISO(d);
+  });
+  return Object.assign({}, o, { fechas });
+}
+
+async function resolverRevisar(id) {
+  const eleccion = {};
+  let faltan = 0;
+  document.querySelectorAll('select[data-rev]').forEach(sel => {
+    if (sel.dataset.rev !== id) return;
+    if (!sel.value) faltan++; else eleccion[sel.dataset.dia] = sel.value;
+  });
+  if (faltan) { showToast('Elige la semana de cada día'); return; }
+  await loadFromCloud();
+  const o = ordersData.find(x => (x._id || orderDocId(x.numEmpleado)) === id);
+  if (!o) { showToast('Pedido no encontrado'); renderOrders(); return; }
+  const ok = await saveOrder(separarAnteriores(fecharDias(o, eleccion), menuData));
+  await loadFromCloud();
+  renderOrders();
+  showToast(ok ? 'Pedido revisado' : 'Error al guardar, intenta de nuevo');
+}
+
 function renderOrders() {
   renderHoy();
+  renderRevisar();
   const c = document.getElementById('ordersContainer');
-  if (!ordersData.length) { c.innerHTML = '<div class=”no-orders”>Aun no hay pedidos</div>'; return; }
+  // Solo los dias de la semana del menu publicado
+  const vista = pedidosDelMenu(ordersData, menuData);
+  if (!vista.length && !cortesiasData.length) { c.innerHTML = '<div class="no-orders">Aun no hay pedidos</div>'; return; }
 
   const dayTotals = {};
   menuData.dias.forEach(d => { dayTotals[d.dia] = 0; });
 
   // Sort by employee number
-  const sorted = [...ordersData].sort((a, b) => {
+  const sorted = [...vista].sort((a, b) => {
     const na = parseInt(a.numEmpleado) || 99999;
     const nb = parseInt(b.numEmpleado) || 99999;
     return na - nb;
@@ -2174,7 +2453,9 @@ function renderOrders() {
     menuData.dias.forEach(d => {
       const qty = (o.detalle && o.detalle[d.dia]) || 0;
       dayTotals[d.dia] += qty;
-      if (qty === 0) {
+      if (qty === 0 && o.revisar.includes(d.dia)) {
+        html += '<td style="color:#e67e22;font-weight:700" title="Por revisar: no se sabe de qué semana es, no se cuenta">?</td>';
+      } else if (qty === 0) {
         html += '<td style="color:#ccc">-</td>';
       } else if (d.platoAlternativo && o.opciones && o.opciones[d.dia]) {
         const isAlt = o.opciones[d.dia] !== d.platoFuerte;
@@ -2215,7 +2496,7 @@ function renderOrders() {
     html += '<tr><td colspan="100%" style="padding:12px 0 4px;font-weight:700;border:none;background:transparent">Desglose por opción:</td></tr>';
     daysWithAlt.forEach(d => {
       const opcCounts = {};
-      ordersData.forEach(o => {
+      vista.forEach(o => {
         const qty = (o.detalle && o.detalle[d.dia]) || 0;
         if (qty > 0) {
           const opcion = (o.opciones && o.opciones[d.dia]) || d.platoFuerte;
@@ -2237,7 +2518,9 @@ function renderOrders() {
 }
 
 function exportarCSV() {
-  if (!ordersData.length) { showToast('No hay pedidos'); return; }
+  // Solo los dias de la semana del menu publicado
+  const pedidos = pedidosDelMenu(ordersData, menuData).filter(o => o.total > 0);
+  if (!pedidos.length) { showToast('No hay pedidos'); return; }
 
   const hd = '#204590';
   const hd2 = '#37A992';
@@ -2245,7 +2528,7 @@ function exportarCSV() {
   const bdr = 'border:1px solid #bdc3c7;padding:8px 12px;';
 
   // Sort orders
-  const sorted = [...ordersData].sort((a, b) => {
+  const sorted = [...pedidos].sort((a, b) => {
     const na = parseInt(a.numEmpleado) || 99999;
     const nb = parseInt(b.numEmpleado) || 99999;
     return na - nb;
@@ -2339,7 +2622,7 @@ function exportarCSV() {
   // Totals row
   const dayTotals = {};
   menuData.dias.forEach(d => { dayTotals[d.dia] = 0; });
-  ordersData.forEach(o => { menuData.dias.forEach(d => { dayTotals[d.dia] += (o.detalle && o.detalle[d.dia]) || 0; }); });
+  pedidos.forEach(o => { menuData.dias.forEach(d => { dayTotals[d.dia] += (o.detalle && o.detalle[d.dia]) || 0; }); });
   cortesiasData.forEach(c => { menuData.dias.forEach(d => { dayTotals[d.dia] += (c.dias && c.dias[d.dia]) ? 1 : 0; }); });
   const gt = Object.values(dayTotals).reduce((a,b) => a+b, 0);
 
@@ -2359,7 +2642,7 @@ function exportarCSV() {
     html += `<tr><td colspan="${colCount}" style="${bdr}background:${hd2};color:#fff;font-weight:bold;font-size:12pt;text-align:center;">DESGLOSE POR OPCION</td></tr>`;
     daysWithAlt.forEach(d => {
       const opcCounts = {};
-      ordersData.forEach(o => {
+      pedidos.forEach(o => {
         const qty = (o.detalle && o.detalle[d.dia]) || 0;
         if (qty > 0) {
           const opcion = (o.opciones && o.opciones[d.dia]) || d.platoFuerte;
@@ -2396,22 +2679,34 @@ function getQuincenaKey(fecha) {
   return `${a}-${m}-${q}`;
 }
 
-function archivarPedidos(lista) {
-  if (lista.length === 0 && cortesiasData.length === 0) return;
+// Pasa al historial los dias de cada pedido con fecha anterior a lunesISO. Cada dia va a la quincena
+// de SU fecha (no a la de la ultima vez que se guardo el pedido). Devuelve las quincenas tocadas.
+function archivarEn(historial, lista, lunesISO) {
+  const tocadas = new Set();
   lista.forEach(o => {
-    const key = getQuincenaKey(o.fecha);
-    if (!historialData[key]) historialData[key] = {};
     const emp = (o.numEmpleado || '0').replace(/^0+/, '') || '0';
-    if (!historialData[key][emp]) historialData[key][emp] = { nombre: o.nombre, comidas: 0, pedidos: [] };
-    if (!historialData[key][emp].pedidos) historialData[key][emp].pedidos = [];
-    historialData[key][emp].comidas += o.total || 0;
-    historialData[key][emp].pedidos.push({
-      fecha: o.fecha,
-      detalle: o.detalle,
-      opciones: o.opciones,
-      total: o.total
+    diasDelPedido(o).filter(x => x.fecha && x.fecha < lunesISO).forEach(x => {
+      const fecha = deISO(x.fecha).toISOString();
+      const key = getQuincenaKey(fecha);
+      tocadas.add(key);
+      if (!historial[key]) historial[key] = {};
+      if (!historial[key][emp]) historial[key][emp] = { nombre: o.nombre, comidas: 0, pedidos: [] };
+      if (!historial[key][emp].pedidos) historial[key][emp].pedidos = [];
+      historial[key][emp].comidas += x.cantidad;
+      historial[key][emp].pedidos.push({
+        fecha,
+        detalle: { [x.dia]: x.cantidad },
+        opciones: x.opcion ? { [x.dia]: x.opcion } : {},
+        total: x.cantidad
+      });
     });
   });
+  return tocadas;
+}
+
+function archivarPedidos(lista) {
+  if (lista.length === 0 && cortesiasData.length === 0) return;
+  archivarEn(historialData, lista, fechaISO(inicioSemanaActual()));
   if (cortesiasData.length > 0) {
     const now = new Date();
     const key = getQuincenaKey(now.toISOString());
@@ -2427,15 +2722,22 @@ function archivarPedidos(lista) {
 async function limpiarPedidos() {
   await loadFromCloud();
   const anteriores = pedidosAnteriores();
-  const actuales = ordersData.length - anteriores.length;
-  if (anteriores.length === 0 && cortesiasData.length === 0) { showToast('No hay pedidos de semanas anteriores para limpiar'); return; }
+  const revisar = pedidosPorRevisar().length;
+  const lunes = fechaISO(inicioSemanaActual());
+  const diasViejos = anteriores.reduce((n, o) => n + diasDelPedido(o).filter(x => x.fecha && x.fecha < lunes).length, 0);
+  const avisoRevisar = revisar ? `\n\n${revisar} pedido(s) tienen días sin semana conocida: no se archivan hasta que elijas su semana en "Pedidos por revisar".` : '';
+  if (anteriores.length === 0 && cortesiasData.length === 0) {
+    showToast(revisar ? 'Hay pedidos por revisar: elige su semana arriba, en "Pedidos por revisar"' : 'No hay pedidos de semanas anteriores para limpiar');
+    renderRevisar();
+    return;
+  }
   if (!historialOk) { showToast('No se pudo cargar el historial. Recarga la página e intenta de nuevo'); return; }
-  if (confirm(`Archivar ${anteriores.length} pedido(s) de semanas anteriores? Se guardaran en el historial para el reporte BUK.` + (actuales ? `\n\n${actuales} pedido(s) de esta semana se quedan.` : ''))) {
+  if (confirm(`Archivar ${diasViejos} comida(s) de semanas anteriores (${anteriores.length} colaborador(es))? Se guardaran en el historial para el reporte BUK.\n\nLos días de esta semana se quedan, aunque estén en el mismo pedido.` + avisoRevisar)) {
     archivarPedidos(anteriores);
     const histOk = await Promise.all(Object.keys(historialData).map(k => saveHistorial(k)));
     if (histOk.some(r => !r)) { showToast('Error al guardar historial, pedidos no borrados'); return; }
     await actualizarMisComidas(anteriores);
-    await deleteOrders(anteriores);
+    await guardarSinArchivados(anteriores);
     await loadFromCloud();
     cortesiasData = [];
     await saveCortesias();
@@ -2645,15 +2947,12 @@ function checkOrderLock() {
   updateCountdown();
 }
 
-function diaYaPaso(diaNombre) {
+function diaYaPaso(diaNombre, ahoraParam) {
   const menuDia = menuData.dias?.find(d => d.dia === diaNombre);
-  if (!menuDia) return true;
-  let mesIdx = MONTH_NAMES.indexOf(menuData.mes);
-  if (mesIdx === -1) return true;
-  const firstDate = menuData.dias[0]?.fecha || menuDia.fecha;
-  if (menuDia.fecha < firstDate) mesIdx = mesIdx < 11 ? mesIdx + 1 : 0;
-  const fechaDia = new Date(menuData.anio, mesIdx, menuDia.fecha);
-  const ahora = new Date();
+  // fechaDiaMenu respeta el cruce de año (Viernes 1 de enero de un menu de diciembre es del año siguiente)
+  const fechaDia = fechaDiaMenu(menuDia, menuData);
+  if (!fechaDia) return true;
+  const ahora = ahoraParam || new Date();
   const hoy = new Date(ahora);
   hoy.setHours(0,0,0,0);
   fechaDia.setHours(0,0,0,0);
@@ -2695,14 +2994,22 @@ function buscarPedido() {
   const order = myOrders[myOrders.length - 1];
   let html = `<div style="margin-bottom:8px;font-size:0.9rem;color:var(--muted);">Pedido de <strong>${esc(order.nombre)}</strong></div>`;
 
-  const dias = Object.keys(order.detalle);
+  // Solo los dias de la semana de este menu; los de semanas anteriores ya no se cancelan
+  const vista = pedidosDelMenu([order], menuData)[0];
+  const dias = vista ? menuData.dias.map(d => d.dia).filter(d => vista.detalle[d] || vista.revisar.includes(d)) : [];
   if (dias.length === 0) {
-    container.innerHTML = '<div class="cancel-empty">No hay dias en este pedido</div>';
+    container.innerHTML = '<div class="cancel-empty">No hay dias de esta semana en tu pedido</div>';
     return;
   }
 
   dias.forEach(dia => {
     const opcion = order.opciones && order.opciones[dia] ? order.opciones[dia] : '';
+    const revisar = vista.revisar.includes(dia);
+    if (revisar && !adminVisible) {
+      html += `<div class="cancel-day-item"><div class="day-info">${esc(dia)}${opcion ? `<small>${esc(opcion)}</small>` : ''}</div>
+        <span style="color:var(--muted);font-size:0.8rem;">Por revisar con el comedor</span></div>`;
+      return;
+    }
     const pasado = !adminVisible && diaYaPaso(dia);
     html += `
       <div class="cancel-day-item">
@@ -2712,7 +3019,7 @@ function buscarPedido() {
         </div>
         ${pasado
           ? `<span style="color:var(--muted);font-size:0.8rem;">Ya pasó</span>`
-          : `<button class="cancel-day-btn" onclick="cancelarDia('${order.nombre}', '${order.fecha}', '${dia}')">Cancelar</button>`
+          : `<button class="cancel-day-btn" onclick="cancelarDia('${esc(order._id || orderDocId(order.numEmpleado))}', '${esc(dia)}')">Cancelar</button>`
         }
       </div>`;
   });
@@ -2720,21 +3027,24 @@ function buscarPedido() {
   container.innerHTML = html;
 }
 
-async function cancelarDia(orderName, orderFecha, dia) {
+async function cancelarDia(id, dia) {
   if (!adminVisible && !isCancelOpen()) { showToast('Horario de cancelacion cerrado'); return; }
   if (!adminVisible && !AUTH.numEmp) { showToast('Entra desde el Gestor de Personal para cancelar'); return; }
   if (!adminVisible && diaYaPaso(dia)) { showToast('Ese día ya pasó, no se puede cancelar'); return; }
 
   await loadFromCloud();
-  const order = ordersData.find(o => o.nombre === orderName && o.fecha === orderFecha);
-  if (!order) { showToast('Pedido no encontrado'); return; }
+  const actual = ordersData.find(o => (o._id || orderDocId(o.numEmpleado)) === id);
+  if (!actual) { showToast('Pedido no encontrado'); return; }
 
+  // Los dias de semanas anteriores se conservan (en `anteriores`) para el historial y BUK
+  const order = separarAnteriores(actual, menuData);
   delete order.detalle[dia];
-  if (order.opciones) delete order.opciones[dia];
+  delete order.opciones[dia];
+  delete order.fechas[dia];
   order.total = Object.values(order.detalle).reduce((a,b) => a+b, 0);
 
   let ok;
-  if (Object.keys(order.detalle).length === 0) {
+  if (Object.keys(order.detalle).length === 0 && !order.anteriores) {
     ok = await deleteOrder(order.numEmpleado);
   } else {
     ok = await saveOrder(order);
@@ -2754,7 +3064,8 @@ function mostrarMisPedidos() {
   if (!num || num.length < 1) { el.classList.remove('visible'); return; }
 
   const numNorm = num.toUpperCase().replace(/^0+/, '') || '0';
-  const misPedidos = ordersData.filter(o => (o.numEmpleado || '').toUpperCase().replace(/^0+/, '') === numNorm);
+  // Solo los dias de la semana de este menu
+  const misPedidos = pedidosDelMenu(ordersData.filter(o => (o.numEmpleado || '').toUpperCase().replace(/^0+/, '') === numNorm), menuData);
   const now = new Date();
   const qKey = getQuincenaKey(now.toISOString());
 
@@ -2936,15 +3247,16 @@ function exportarBUK() {
     });
   }
 
-  // Add current orders that fall in this period (not yet archived)
-  ordersData.forEach(o => {
-    const f = new Date(o.fecha);
+  // Comidas aun no archivadas cuya FECHA DEL DIA cae en este periodo
+  comidasSinArchivar().forEach(x => {
+    const f = deISO(x.fecha);
     if (f >= fechaDesde && f <= fechaHasta) {
-      const key = (o.numEmpleado || '0').replace(/^0+/, '') || '0';
-      if (!conteo[key]) conteo[key] = { nombre: o.nombre, comidas: 0 };
-      conteo[key].comidas += o.total || 0;
+      const key = (x.numEmpleado || '0').replace(/^0+/, '') || '0';
+      if (!conteo[key]) conteo[key] = { nombre: x.nombre, comidas: 0 };
+      conteo[key].comidas += x.cantidad;
     }
   });
+  const sinSemana = pedidosPorRevisar().length;
 
   const PRECIO = 56.71;
   const meses = ['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'];
@@ -2969,7 +3281,7 @@ function exportarBUK() {
   a.click();
   cerrarBukModal();
 
-  showToast('Reporte BUK descargado');
+  showToast(sinSemana ? `Reporte BUK descargado. Ojo: ${sinSemana} pedido(s) por revisar no se incluyen` : 'Reporte BUK descargado');
 }
 
 let facturaQuincena = 1;
@@ -3044,28 +3356,14 @@ function exportarFactura() {
     });
   }
 
-  ordersData.forEach(o => {
-    const f = new Date(o.fecha);
+  // Comidas aun no archivadas, por la fecha real de cada dia
+  comidasSinArchivar().forEach(x => {
+    const f = deISO(x.fecha);
     if (f >= fechaDesde && f <= fechaHasta) {
-      const emp = (o.numEmpleado || '0').replace(/^0+/, '') || '0';
+      const emp = (x.numEmpleado || '0').replace(/^0+/, '') || '0';
       const catName = findCatEntry(emp);
-      if (!personas[emp]) personas[emp] = { nombre: catName ? catName.nombre : o.nombre, dias: {} };
-      if (o.detalle) {
-        const dayNames = ['Domingo','Lunes','Martes','Miercoles','Jueves','Viernes','Sabado'];
-        Object.entries(o.detalle).forEach(([dia, qty]) => {
-          const targetDow = dayNames.indexOf(dia);
-          if (targetDow >= 0) {
-            const orderDate = new Date(o.fecha);
-            const weekStart = new Date(orderDate);
-            weekStart.setDate(orderDate.getDate() - orderDate.getDay());
-            const targetDate = new Date(weekStart);
-            targetDate.setDate(weekStart.getDate() + targetDow);
-            if (targetDate >= fechaDesde && targetDate <= fechaHasta) {
-              personas[emp].dias[targetDate.getDate()] = (personas[emp].dias[targetDate.getDate()] || 0) + qty;
-            }
-          }
-        });
-      }
+      if (!personas[emp]) personas[emp] = { nombre: catName ? catName.nombre : x.nombre, dias: {} };
+      personas[emp].dias[f.getDate()] = (personas[emp].dias[f.getDate()] || 0) + x.cantidad;
     }
   });
 
@@ -3194,28 +3492,14 @@ function exportarFacturaXLSX() {
     });
   }
 
-  ordersData.forEach(o => {
-    const f = new Date(o.fecha);
+  // Comidas aun no archivadas, por la fecha real de cada dia
+  comidasSinArchivar().forEach(x => {
+    const f = deISO(x.fecha);
     if (f >= fechaDesde && f <= fechaHasta) {
-      const emp = (o.numEmpleado || '0').replace(/^0+/, '') || '0';
+      const emp = (x.numEmpleado || '0').replace(/^0+/, '') || '0';
       const catName = findCatEntry(emp);
-      if (!personas[emp]) personas[emp] = { nombre: catName ? catName.nombre : o.nombre, dias: {} };
-      if (o.detalle) {
-        const dayNames = ['Domingo','Lunes','Martes','Miercoles','Jueves','Viernes','Sabado'];
-        Object.entries(o.detalle).forEach(([dia, qty]) => {
-          const targetDow = dayNames.indexOf(dia);
-          if (targetDow >= 0) {
-            const orderDate = new Date(o.fecha);
-            const weekStart = new Date(orderDate);
-            weekStart.setDate(orderDate.getDate() - orderDate.getDay());
-            const targetDate = new Date(weekStart);
-            targetDate.setDate(weekStart.getDate() + targetDow);
-            if (targetDate >= fechaDesde && targetDate <= fechaHasta) {
-              personas[emp].dias[targetDate.getDate()] = (personas[emp].dias[targetDate.getDate()] || 0) + qty;
-            }
-          }
-        });
-      }
+      if (!personas[emp]) personas[emp] = { nombre: catName ? catName.nombre : x.nombre, dias: {} };
+      personas[emp].dias[f.getDate()] = (personas[emp].dias[f.getDate()] || 0) + x.cantidad;
     }
   });
 
